@@ -1,0 +1,871 @@
+--[[
+    LIGHT HUB | FIND FRUIT KAITUN  (Blox Fruits - Sea 1 / 2 / 3)
+
+    Fluxo:
+      1. Detecta o Sea pelo PlaceId.
+      2. Gira o gacha (ZiolesGacha) e SO continua depois que o spinner
+         terminar e a fruta for guardada no inventario.
+      3. Procura fruta spawnada no server:
+           - se o player ja tem a fruta -> ignora
+           - se nao tem -> voa ate ela, pega e guarda (StoreFruit)
+      4. Sem fruta util no server -> pula de server (hop) e repete.
+
+    Base das sources enviadas:
+      - Gacha  : vxeze_lua   (GachaClient.CheckGachaAsync / PurchaseGachaAsync)
+      - Hop    : Arya_Kaitun (__ServerBrowser) + fallback API publica
+      - Voo    : Arya_Kaitun (TweenService + BodyVelocity + noclip)
+      - Store  : Arya_Kaitun / Banana (CommF_ "StoreFruit")
+
+    CONFIG (feita no LOADER, nao precisa editar este arquivo):
+
+        getgenv().LocalConfig = {
+            ["Auto Gacha"] = true,        -- true = gira a roleta | false = so procura fruta
+            ["Team"]       = "Pirates",   -- "Pirates" ou "Marines"
+        }
+        loadstring(game:HttpGet("https://seu-link/LightHub_FindFruit.lua"))()
+
+    Obs.: use getgenv() (ou _G) no loader. Uma variavel "local" do loader
+    nao e visivel para o script carregado pelo loadstring.
+    Depois de cada hop o proprio script se re-executa (queue_on_teleport)
+    com a mesma config, usando o link fixo abaixo (SCRIPT_URL).
+]]
+
+local SCRIPT_URL = "https://raw.githubusercontent.com/RealLight888/LightHubBf/refs/heads/main/FindFruit"
+
+repeat task.wait() until game:IsLoaded()
+
+local genv = (getgenv and getgenv()) or _G
+local runId = {}
+genv.LightHubRun = runId
+local function active() return genv.LightHubRun == runId end
+print("[Light Hub] iniciando...")
+
+------------------------------------------------------------------ LOCAL CONFIG (vem do loader)
+local LocalConfig = {
+	["Auto Gacha"] = true,
+	["Team"]       = "Pirates",
+}
+do
+	local user = genv.LocalConfig
+	if type(user) ~= "table" then user = _G.LocalConfig end
+	if type(user) == "table" then
+		for k, v in pairs(user) do LocalConfig[k] = v end
+	end
+end
+
+------------------------------------------------------------------ CONFIG
+-- identifica true/false em varios formatos: true/false, "true"/"false",
+-- 1/0, "on"/"off", "sim"/"nao"
+local function parseBool(v, default)
+	if type(v) == "boolean" then return v end
+	if type(v) == "number" then return v ~= 0 end
+	if type(v) == "string" then
+		local l = string.lower((v:gsub("%s+", "")))
+		if l == "true" or l == "1" or l == "on" or l == "sim" or l == "yes" then return true end
+		if l == "false" or l == "0" or l == "off" or l == "nao" or l == "no" then return false end
+	end
+	if v ~= nil then
+		warn("[Light Hub] Valor invalido para Auto Gacha ('" .. tostring(v) .. "'), usando " .. tostring(default))
+	end
+	return default
+end
+
+local function normalizeTeam(t)
+	local l = string.lower(tostring(t or ""))
+	if l:find("marine") then return "Marines" end
+	if l:find("pirate") then return "Pirates" end
+	warn("[Light Hub] Team invalido ('" .. tostring(t) .. "'), usando Pirates.")
+	return "Pirates"
+end
+
+local Config = {
+	Team          = normalizeTeam(LocalConfig["Team"]),
+	AutoGacha     = parseBool(LocalConfig["Auto Gacha"], true),
+	FlySpeed      = 300,         -- studs/s
+	MaxPlayersHop = 10,          -- prefere servers com menos players que isso
+	VisitedFile   = "LightHub_Visited.json",
+	VisitedTTL    = 3600,        -- s para esquecer um server visitado
+}
+
+------------------------------------------------------------------ SERVICES
+local Players         = game:GetService("Players")
+local RS              = game:GetService("ReplicatedStorage")
+local TweenService    = game:GetService("TweenService")
+local RunService      = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService     = game:GetService("HttpService")
+local CoreGui         = game:GetService("CoreGui")
+
+local lp = Players.LocalPlayer
+local Remotes = RS:WaitForChild("Remotes")
+local CommF   = Remotes:WaitForChild("CommF_")
+lp:WaitForChild("Data")
+
+------------------------------------------------------------------ SEA
+local SeaIndex = 0
+do
+	local id = game.PlaceId
+	if id == 2753915549 or id == 85211729168715 then SeaIndex = 1
+	elseif id == 4442272183 or id == 79091703265657 then SeaIndex = 2
+	elseif id == 7449423635 or id == 100117331123089 then SeaIndex = 3 end
+end
+if SeaIndex == 0 then
+	warn("[Light Hub] PlaceId desconhecido, abortando.")
+	return
+end
+
+------------------------------------------------------------------ UI (um unico quadrado)
+local Stats = { Hops = 0, Stored = 0 }
+local UI = {}
+
+do
+	local YELLOW = Color3.fromRGB(255, 204, 0)
+	local BG     = Color3.fromRGB(18, 18, 22)
+	local PANEL  = Color3.fromRGB(28, 28, 34)
+	local TEXT   = Color3.fromRGB(235, 235, 235)
+	local DIM    = Color3.fromRGB(150, 150, 160)
+
+	local parent = (gethui and gethui()) or CoreGui
+	pcall(function()
+		local old = parent:FindFirstChild("LightHubUI")
+		if old then old:Destroy() end
+	end)
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "LightHubUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+	gui.Parent = parent
+
+	local frame = Instance.new("Frame")
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	frame.Position = UDim2.fromScale(0.5, 0.5)
+	frame.Size = UDim2.fromOffset(360, 292)
+	frame.BackgroundColor3 = BG
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+	local stroke = Instance.new("UIStroke", frame)
+	stroke.Color = YELLOW
+	stroke.Thickness = 1.5
+
+	local function label(text, size, color, y, h, bold)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Position = UDim2.fromOffset(16, y)
+		l.Size = UDim2.new(1, -32, 0, h)
+		l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+		l.TextSize = size
+		l.TextColor3 = color
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextTruncate = Enum.TextTruncate.AtEnd
+		l.Text = text
+		l.Parent = frame
+		return l
+	end
+
+	label("LIGHT HUB", 20, YELLOW, 10, 24, true)
+	label("FIND FRUIT DASHBOARD", 11, DIM, 34, 14, false)
+
+	local bar = Instance.new("Frame")
+	bar.Position = UDim2.new(1, -76, 0, 14)
+	bar.Size = UDim2.fromOffset(60, 4)
+	bar.BackgroundColor3 = YELLOW
+	bar.BorderSizePixel = 0
+	bar.Parent = frame
+
+	local box = Instance.new("Frame")
+	box.Position = UDim2.fromOffset(12, 58)
+	box.Size = UDim2.new(1, -24, 0, 72)
+	box.BackgroundColor3 = PANEL
+	box.BorderSizePixel = 0
+	box.Parent = frame
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+
+	local cap = Instance.new("TextLabel")
+	cap.BackgroundTransparency = 1
+	cap.Position = UDim2.fromOffset(10, 6)
+	cap.Size = UDim2.new(1, -20, 0, 14)
+	cap.Font = Enum.Font.GothamBold
+	cap.TextSize = 11
+	cap.TextColor3 = YELLOW
+	cap.TextXAlignment = Enum.TextXAlignment.Left
+	cap.Text = "STATUS"
+	cap.Parent = box
+
+	UI.Status = Instance.new("TextLabel")
+	UI.Status.BackgroundTransparency = 1
+	UI.Status.Position = UDim2.fromOffset(10, 22)
+	UI.Status.Size = UDim2.new(1, -20, 0, 46)
+	UI.Status.Font = Enum.Font.GothamMedium
+	UI.Status.TextSize = 13
+	UI.Status.TextColor3 = TEXT
+	UI.Status.TextXAlignment = Enum.TextXAlignment.Left
+	UI.Status.TextYAlignment = Enum.TextYAlignment.Top
+	UI.Status.TextWrapped = true
+	UI.Status.Text = "Iniciando..."
+	UI.Status.Parent = box
+
+	local function row(name, y)
+		local k = label(name, 12, DIM, y, 16, false)
+		local v = label("-", 12, TEXT, y, 16, true)
+		v.TextXAlignment = Enum.TextXAlignment.Right
+		return v
+	end
+
+	UI.Sea    = row("Sea",       142)
+	UI.Island = row("Ilha",      162)
+	UI.Fruit  = row("Fruta",     182)
+	UI.Gacha  = row("Gacha",     202)
+	UI.Next   = row("Proxima roleta", 222)
+	UI.Count  = row("Guardadas / Hops", 244)
+end
+
+local noMoney = false
+local lastStatus = ""
+local function setStatus(t)
+	if tostring(t) ~= lastStatus then print("[Light Hub] " .. tostring(t)) end
+	lastStatus = tostring(t)
+	if noMoney then
+		UI.Status.Text = "Player sem Dinheiro para roletar\n" .. lastStatus
+	else
+		UI.Status.Text = lastStatus
+	end
+end
+local function setNoMoney(v)
+	if noMoney == v then return end
+	noMoney = v
+	setStatus(lastStatus)
+end
+local function setFruit(t)  UI.Fruit.Text  = tostring(t) end
+local function setGacha(t)  UI.Gacha.Text  = tostring(t) end
+local function refreshCount()
+	UI.Count.Text = Stats.Stored .. " / " .. Stats.Hops
+end
+UI.Sea.Text = "Sea " .. SeaIndex
+setFruit("nenhuma")
+setGacha("-")
+refreshCount()
+
+------------------------------------------------------------------ HELPERS
+local function hrp()
+	local c = lp.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function alive()
+	local c = lp.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	return h and h.Health > 0 and hrp() ~= nil
+end
+
+local function waitAlive()
+	while not alive() do task.wait(0.5) end
+end
+
+-- ilha mais proxima (deteccao de ilhas pelo _WorldOrigin.Locations)
+local function nearestIsland(pos)
+	local best, bestD = nil, math.huge
+	pcall(function()
+		local locs = workspace:WaitForChild("_WorldOrigin", 5):WaitForChild("Locations", 5)
+		for _, p in ipairs(locs:GetChildren()) do
+			if p:IsA("BasePart") then
+				local d = (p.Position - pos).Magnitude
+				if d < bestD then best, bestD = p.Name, d end
+			end
+		end
+	end)
+	return best or "Desconhecida"
+end
+
+task.spawn(function()
+	while active() do
+		task.wait(2)
+		local r = hrp()
+		if r then UI.Island.Text = nearestIsland(r.Position) end
+	end
+end)
+
+-- Fruit "Bomb Fruit" -> "Bomb-Bomb" ; "T-Rex Fruit" -> "TRex-TRex"
+local function fruitId(name)
+	local base = tostring(name):gsub(" Fruit", ""):gsub("%-", ""):gsub("%s+", "")
+	return base .. "-" .. base
+end
+
+local function toolFruitId(tool)
+	return tool:GetAttribute("OriginalName") or fruitId(tool.Name)
+end
+
+local function getOwned()
+	local owned = {}
+	local ok, inv = pcall(function() return CommF:InvokeServer("getInventory") end)
+	if ok and type(inv) == "table" then
+		for _, v in pairs(inv) do
+			if type(v) == "table" and v.Type == "Blox Fruit" and v.Name then
+				owned[v.Name] = true
+			end
+		end
+	end
+	for _, container in ipairs({ lp.Backpack, lp.Character }) do
+		if container then
+			for _, t in ipairs(container:GetChildren()) do
+				if t:IsA("Tool") and string.find(t.Name, "Fruit") then
+					owned[toolFruitId(t)] = true
+				end
+			end
+		end
+	end
+	return owned
+end
+
+------------------------------------------------------------------ TEAM
+if not lp.Team then
+	local tries = 0
+	repeat
+		tries = tries + 1
+		setStatus("Entrando no time " .. Config.Team .. " (" .. tries .. ")")
+		pcall(function() CommF:InvokeServer("SetTeam", Config.Team) end)
+		local t0 = tick()
+		repeat task.wait(0.5) until lp.Team or tick() - t0 > 6
+	until lp.Team or tries >= 10
+	task.wait(2)
+end
+
+setStatus("Aguardando personagem...")
+repeat task.wait(0.5) until lp.Character and hrp()
+
+------------------------------------------------------------------ VOO
+local noclipOn = false
+RunService.Stepped:Connect(function()
+	if not noclipOn or not lp.Character then return end
+	for _, p in ipairs(lp.Character:GetDescendants()) do
+		if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+	end
+end)
+
+local function flyTo(targetPos, stillValid)
+	local root = hrp()
+	if not root then return false end
+	noclipOn = true
+
+	local head = lp.Character:FindFirstChild("Head")
+	local bv = Instance.new("BodyVelocity")
+	bv.Name = "LightHubFloat"
+	bv.MaxForce = Vector3.new(0, math.huge, 0)
+	bv.Velocity = Vector3.zero
+	bv.Parent = head or root
+
+	-- sobe antes para nao bater em construcoes, anda na altura e desce
+	local cruiseY = math.max(root.Position.Y, targetPos.Y) + 60
+	local waypoints = {
+		Vector3.new(root.Position.X, cruiseY, root.Position.Z),
+		Vector3.new(targetPos.X, cruiseY, targetPos.Z),
+		targetPos,
+	}
+
+	local ok = true
+	for _, wp in ipairs(waypoints) do
+		root = hrp()
+		if not root then ok = false break end
+		local dist = (root.Position - wp).Magnitude
+		local tween = TweenService:Create(
+			root,
+			TweenInfo.new(math.max(dist / Config.FlySpeed, 0.05), Enum.EasingStyle.Linear),
+			{ CFrame = CFrame.new(wp) }
+		)
+		tween:Play()
+		while tween.PlaybackState == Enum.PlaybackState.Playing do
+			task.wait(0.1)
+			if stillValid and not stillValid() then
+				tween:Cancel()
+				ok = false
+				break
+			end
+			if not alive() then tween:Cancel() ok = false break end
+		end
+		if not ok then break end
+	end
+
+	pcall(function() bv:Destroy() end)
+	noclipOn = false
+	return ok
+end
+
+------------------------------------------------------------------ STORE
+local function storeAllFruits()
+	local stored = 0
+	for _ = 1, 3 do
+		local any = false
+		for _, container in ipairs({ lp.Backpack, lp.Character }) do
+			if container then
+				for _, t in ipairs(container:GetChildren()) do
+					if t:IsA("Tool") and string.find(t.Name, "Fruit") then
+						any = true
+						local id = toolFruitId(t)
+						setStatus("Guardando " .. id)
+						pcall(function() CommF:InvokeServer("StoreFruit", id, t) end)
+						task.wait(0.6)
+						if not t.Parent or (t.Parent ~= lp.Backpack and t.Parent ~= lp.Character) then
+							stored = stored + 1
+						end
+					end
+				end
+			end
+		end
+		if not any then break end
+	end
+	if stored > 0 then
+		Stats.Stored = Stats.Stored + stored
+		refreshCount()
+	end
+	return stored
+end
+
+local function hasFruitTool()
+	for _, container in ipairs({ lp.Backpack, lp.Character }) do
+		if container then
+			for _, t in ipairs(container:GetChildren()) do
+				if t:IsA("Tool") and string.find(t.Name, "Fruit") then return true end
+			end
+		end
+	end
+	return false
+end
+
+------------------------------------------------------------------ GACHA
+local GachaClient, GachaWindow
+pcall(function() GachaClient = require(RS.Controllers.GachaClient) end)
+pcall(function() GachaWindow = require(RS.Controllers.UI.GachaWindow) end)
+
+local GACHA_NAME  = "ZiolesGacha"
+local gachaBusy   = false
+local gachaNextAt = 0
+local gachaCooldownEnd = nil   -- horario (server time) em que a roleta libera
+local gachaReady = false
+
+local function gachaMissing(info)
+	if info.PaidRandomItemsRestricted and info.PaidRandomItemsRestricted.Value then
+		return info.PaidRandomItemsRestricted, "Restricted"
+	end
+	for _, k in ipairs({ "Level", "Price", "Cooldown" }) do
+		if info[k] and info[k].RequirementMet == false then return info[k], k end
+	end
+	return nil
+end
+
+local function spinnerOpen()
+	local pg = lp:FindFirstChild("PlayerGui")
+	local sw = pg and pg:FindFirstChild("SpinnerWindow")
+	return sw and sw.Enabled
+end
+
+local function closeGachaUI()
+	pcall(function() if GachaWindow and GachaWindow.IsOpen() then GachaWindow.Close() end end)
+	pcall(function()
+		local Spinner = require(RS.Controllers.UI.Spinner)
+		if spinnerOpen() then Spinner:Close() end
+	end)
+end
+
+local function tryGacha()
+	if not Config.AutoGacha or not GachaClient then
+		setGacha("desligado")
+		return
+	end
+	if workspace:GetServerTimeNow() < gachaNextAt then return end
+
+	local ok, info = pcall(GachaClient.CheckGachaAsync, GACHA_NAME, "Blox Fruit Gacha")
+	if not ok or type(info) ~= "table" then
+		gachaNextAt = workspace:GetServerTimeNow() + 60
+		setGacha("indisponivel")
+		return
+	end
+
+	local missing, kind = gachaMissing(info)
+	if missing then
+		gachaReady = false
+		setNoMoney(kind == "Price")
+		gachaCooldownEnd = missing.TimeEnds
+		gachaNextAt = (missing.TimeEnds and (missing.TimeEnds + 1))
+			or (workspace:GetServerTimeNow() + (kind == "Price" and 20 or 60))
+		setGacha(kind == "Price" and "sem dinheiro" or "aguardando")
+		return
+	end
+
+	-- comeca o gacha: bloqueia o hop ate acabar + guardar
+	setNoMoney(false)
+	gachaReady = false
+	gachaCooldownEnd = nil
+	gachaBusy = true
+	setGacha("girando")
+	setStatus("Girando gacha de fruta...")
+	local before = getOwned()
+	local bought = pcall(GachaClient.PurchaseGachaAsync, GACHA_NAME)
+	if not bought then
+		gachaBusy = false
+		gachaReady = true
+		gachaNextAt = workspace:GetServerTimeNow() + 15
+		setGacha("falhou")
+		return
+	end
+
+	-- espera o spinner abrir e terminar
+	local t0 = tick()
+	while not spinnerOpen() and tick() - t0 < 6 do task.wait(0.2) end
+	t0 = tick()
+	while spinnerOpen() and tick() - t0 < 40 do
+		task.wait(0.3)
+		setStatus("Roleta rodando...")
+		-- fecha assim que o botao de fechar aparecer (spinner terminou)
+		pcall(function()
+			local nav = lp.PlayerGui.SpinnerWindow.AboveSpinner.Navigation.CloseButton
+			if nav.Visible then closeGachaUI() end
+		end)
+	end
+	closeGachaUI()
+
+	-- espera a fruta chegar na mochila e guarda
+	setStatus("Roleta finalizada, guardando fruta...")
+	t0 = tick()
+	while not hasFruitTool() and tick() - t0 < 12 do task.wait(0.3) end
+	storeAllFruits()
+
+	local after = getOwned()
+	for id in pairs(after) do
+		if not before[id] then setFruit("gacha: " .. id) end
+	end
+
+	gachaNextAt = workspace:GetServerTimeNow() + 5
+	setGacha("ok")
+	gachaBusy = false
+end
+
+local function fmtTime(sec)
+	sec = math.max(0, math.floor(sec))
+	return string.format("%02d:%02d:%02d", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
+end
+
+task.spawn(function()
+	while active() do
+		local txt = "-"
+		if not Config.AutoGacha then
+			txt = "desligado"
+		elseif noMoney then
+			txt = "sem dinheiro"
+		elseif gachaBusy then
+			txt = "girando..."
+		elseif gachaCooldownEnd then
+			local left = gachaCooldownEnd - workspace:GetServerTimeNow()
+			txt = left > 0 and fmtTime(left) or "disponivel"
+		elseif gachaReady then
+			txt = "disponivel"
+		end
+		UI.Next.Text = txt
+		task.wait(0.5)
+	end
+end)
+
+------------------------------------------------------------------ PROCURA / COLETA
+local ignored = {}   -- frutas (instancias) que ja decidimos ignorar neste server
+
+local function listSpawnedFruits()
+	local out = {}
+	for _, v in ipairs(workspace:GetChildren()) do
+		if string.find(v.Name, "Fruit") and not Players:FindFirstChild(v.Name)
+			and v:FindFirstChild("Handle") and not ignored[v] then
+			table.insert(out, v)
+		end
+	end
+	return out
+end
+
+local function collectFruit(fruit, id)
+	local handle = fruit:FindFirstChild("Handle")
+	if not handle then return false end
+
+	setFruit(id)
+	setStatus("Voando ate " .. id .. " (" .. nearestIsland(handle.Position) .. ")")
+
+	local function valid()
+		return fruit.Parent == workspace and fruit:FindFirstChild("Handle") ~= nil
+	end
+
+	local pos = handle.Position
+	local reached = flyTo(pos, valid)
+	if not valid() then
+		-- alguem pegou ou sumiu; pode ter sido a gente
+		return hasFruitTool()
+	end
+	if not reached then return false end
+
+	-- encosta na fruta (Touched) ate ela entrar na mochila
+	setStatus("Pegando " .. id)
+	local t0 = tick()
+	while valid() and tick() - t0 < 8 do
+		local root = hrp()
+		if root and handle then
+			root.CFrame = handle.CFrame
+			pcall(function()
+				firetouchinterest(root, handle, 0)
+				task.wait(0.05)
+				firetouchinterest(root, handle, 1)
+			end)
+		end
+		task.wait(0.2)
+		if hasFruitTool() then break end
+	end
+
+	t0 = tick()
+	while not hasFruitTool() and tick() - t0 < 4 do task.wait(0.2) end
+	if hasFruitTool() then
+		storeAllFruits()
+		return true
+	end
+	return false
+end
+
+------------------------------------------------------------------ HOP
+local function loadVisited()
+	local data = {}
+	pcall(function()
+		if isfile and isfile(Config.VisitedFile) then
+			data = HttpService:JSONDecode(readfile(Config.VisitedFile))
+		end
+	end)
+	local now, clean = os.time(), {}
+	for job, ts in pairs(data) do
+		if type(ts) == "number" and now - ts < Config.VisitedTTL then clean[job] = ts end
+	end
+	clean[game.JobId] = now
+	pcall(function()
+		if writefile then writefile(Config.VisitedFile, HttpService:JSONEncode(clean)) end
+	end)
+	return clean
+end
+local Visited = loadVisited()
+
+local function saveVisited(job)
+	Visited[job] = os.time()
+	pcall(function()
+		if writefile then writefile(Config.VisitedFile, HttpService:JSONEncode(Visited)) end
+	end)
+end
+
+local function queueSelf()
+	local q = queue_on_teleport or (syn and syn.queue_on_teleport)
+	if not q then return end
+	local code = ('getgenv().LocalConfig = {["Auto Gacha"] = %s, ["Team"] = %q}\nloadstring(game:HttpGet(%q))()')
+		:format(tostring(Config.AutoGacha), Config.Team, SCRIPT_URL)
+	pcall(q, code)
+end
+
+local function browserServers()
+	local browser = RS:FindFirstChild("__ServerBrowser")
+	if not browser then return nil end
+	local result, done = nil, false
+	task.spawn(function()
+		for page = 1, 100 do
+			if done then return end
+			local ok, res = pcall(function() return browser:InvokeServer(page) end)
+			if ok and type(res) == "table" and next(res) ~= nil then
+				result = res
+				done = true
+				return
+			end
+		end
+		done = true
+	end)
+	local t0 = tick()
+	while not done and tick() - t0 < 10 do task.wait(0.1) end
+	done = true
+	return result
+end
+
+local ServerCache, ServerCacheAt = nil, 0
+local serversRefreshing = false
+local function refreshServers()
+	if serversRefreshing then return end
+	serversRefreshing = true
+	local s = browserServers()
+	if s then ServerCache, ServerCacheAt = s, os.time() end
+	serversRefreshing = false
+end
+
+local function getServers()
+	if ServerCache and os.time() - ServerCacheAt < 240 then return ServerCache end
+	if not serversRefreshing then task.spawn(refreshServers) end
+	local t0 = tick()
+	while serversRefreshing and tick() - t0 < 6 do task.wait(0.1) end
+	return ServerCache
+end
+task.spawn(function()
+	while active() do
+		pcall(refreshServers)
+		task.wait(90)
+	end
+end)
+
+local function pickBrowserJob(servers)
+	local pool = {}
+	for job, info in pairs(servers) do
+		if job ~= game.JobId and not Visited[job] then
+			local count = type(info) == "table" and tonumber(info.Count) or 99
+			table.insert(pool, { job = job, count = count })
+		end
+	end
+	if #pool == 0 then return nil end
+	table.sort(pool, function(a, b) return a.count < b.count end)
+	local limit = {}
+	for _, s in ipairs(pool) do
+		if s.count < Config.MaxPlayersHop then table.insert(limit, s) end
+	end
+	local list = (#limit > 0) and limit or pool
+	return list[math.random(1, #list)].job
+end
+
+local function pickHttpJob()
+	local ok, body = pcall(function()
+		return game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId
+			.. "/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true")
+	end)
+	if not ok then return nil end
+	local ok2, data = pcall(function() return HttpService:JSONDecode(body) end)
+	if not ok2 or not data or not data.data then return nil end
+	local pool = {}
+	for _, s in ipairs(data.data) do
+		if s.id ~= game.JobId and not Visited[s.id]
+			and tonumber(s.playing) and tonumber(s.maxPlayers) and s.playing < s.maxPlayers then
+			table.insert(pool, s.id)
+		end
+	end
+	if #pool == 0 then return nil end
+	return pool[math.random(1, #pool)]
+end
+
+local teleportFailed = false
+
+local function hop()
+	-- nunca pula durante gacha ou com fruta ainda na mochila
+	while gachaBusy or hasFruitTool() do
+		if hasFruitTool() and not gachaBusy then storeAllFruits() end
+		task.wait(0.5)
+	end
+
+	setStatus("Procurando outro server...")
+	queueSelf()
+
+	for attempt = 1, 20 do
+		local servers = getServers()
+		local n = 0
+		if servers then for _ in pairs(servers) do n = n + 1 end end
+		print("[Light Hub] servers disponiveis:", n)
+		local job = servers and pickBrowserJob(servers)
+		if job then
+			setStatus("Pulando de server (" .. attempt .. ")")
+			saveVisited(job)
+			Stats.Hops = Stats.Hops + 1
+			refreshCount()
+			teleportFailed = false
+			-- tentativas impares: teleport do proprio jogo (__ServerBrowser, igual as sources)
+			-- tentativas pares: TeleportService. Roda em task.spawn para nunca travar o hop.
+			local useGame = (attempt % 2 == 1)
+			print("[Light Hub] hop ->", job, useGame and "(__ServerBrowser)" or "(TeleportService)")
+			task.spawn(function()
+				if useGame then
+					pcall(function()
+						RS:WaitForChild("__ServerBrowser"):InvokeServer("teleport", job)
+					end)
+				else
+					pcall(function()
+						TeleportService:TeleportToPlaceInstance(game.PlaceId, job, lp)
+					end)
+				end
+			end)
+			local t0 = tick()
+			while not teleportFailed and tick() - t0 < 15 do task.wait(0.1) end
+		else
+			local j2 = pickHttpJob()
+			if j2 then
+				setStatus("Pulando de server via API (" .. attempt .. ")")
+				saveVisited(j2)
+				Stats.Hops = Stats.Hops + 1
+				refreshCount()
+				teleportFailed = false
+				pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, j2, lp) end)
+				local t0 = tick()
+				while not teleportFailed and tick() - t0 < 10 do task.wait(0.1) end
+			else
+				setStatus("Nenhum server encontrado (" .. attempt .. "/20), tentando de novo...")
+				Visited = {}
+				task.wait(5)
+			end
+		end
+	end
+	pcall(function() TeleportService:Teleport(game.PlaceId, lp) end)
+	setStatus("Sem server disponivel. Aguardando 20s...")
+	task.wait(20)
+end
+
+TeleportService.TeleportInitFailed:Connect(function()
+	teleportFailed = true
+	setStatus("Falha no teleport, tentando outro server...")
+end)
+
+------------------------------------------------------------------ LOOP PRINCIPAL
+task.spawn(function()
+	while active() do
+		task.wait(1)
+		pcall(function() if not gachaBusy then tryGacha() end end)
+		-- guarda qualquer fruta solta (ex.: dropada/gacha) fora do fluxo do gacha
+		pcall(function() if not gachaBusy and hasFruitTool() then storeAllFruits() end end)
+	end
+end)
+
+local function mainStep()
+	waitAlive()
+	while gachaBusy do task.wait(0.5) end
+
+	local owned
+	local target, targetId
+
+	for _, f in ipairs(listSpawnedFruits()) do
+		owned = owned or getOwned()
+		local id = f:GetAttribute("OriginalName") or fruitId(f.Name)
+		if owned[id] then
+			ignored[f] = true
+			setFruit(id .. " (ja tem)")
+		else
+			target, targetId = f, id
+			break
+		end
+	end
+
+	if target then
+		local ok = collectFruit(target, targetId)
+		if not ok and target.Parent == workspace then
+			-- nao conseguiu pegar: ignora para nao travar no loop
+			ignored[target] = true
+		end
+		-- depois de tentar, reavalia o server (pode ter outra fruta)
+	else
+		setFruit("nenhuma")
+		setStatus("Nenhuma fruta nova neste server.")
+		hop()
+		task.wait(1)
+	end
+end
+
+task.spawn(function()
+	setStatus("Sea " .. SeaIndex .. " detectado. Verificando frutas...")
+	task.wait(1.5)
+
+	while active() do
+		local ok, err = pcall(mainStep)
+		if not ok then
+			warn("[Light Hub] erro: " .. tostring(err))
+			setStatus("Erro: " .. tostring(err))
+			task.wait(2)
+		end
+	end
+end)
